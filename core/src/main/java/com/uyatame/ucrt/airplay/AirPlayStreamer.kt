@@ -41,6 +41,12 @@ internal class AirPlayStreamer(
 
     private val curTS = AtomicInteger(ts0)
 
+    // Sync anchor: the stream-clock position (syncBaseTs) that was
+    // current at syncBaseNs (System.nanoTime). Updated wherever the
+    // pacing loop (re)bases its start time.
+    @Volatile private var syncBaseNs: Long = 0
+    @Volatile private var syncBaseTs: Int = 0
+
     // 実行世代。stream() のたびに進み、stop() でも進む。
     // ループ類は自分の世代が現役の間だけ回る (前回の残りが新しい実行を邪魔しない)。
     @Volatile
@@ -121,6 +127,8 @@ internal class AirPlayStreamer(
             var startNs = System.nanoTime()
             var seq = if (seqNext >= 0) seqNext else seq0
             var ts = curTS.get()
+            syncBaseNs = startNs
+            syncBaseTs = ts
             var frame = startFrame.coerceIn(0, totalFrames)
             var sent = 0
             sentFrames = 0
@@ -131,6 +139,7 @@ internal class AirPlayStreamer(
                     val t0 = System.nanoTime()
                     Thread.sleep(50)
                     startNs += System.nanoTime() - t0
+                    syncBaseNs = startNs
                 }
                 if (!alive(gen)) break
                 val framesThis = minOf(352, totalFrames - frame)
@@ -283,15 +292,25 @@ internal class AirPlayStreamer(
             Thread.sleep(1000)
             if (!alive(gen)) break
             try {
+                val baseNs = syncBaseNs
+                if (baseNs == 0L) continue
+                // Position from the stream clock at full resolution,
+                // not the packet-quantised curTS: strict receivers
+                // difference consecutive sync anchors to measure the
+                // sender clock, and a 352-step position makes that
+                // measurement oscillate (audible warble). The NTP
+                // field is the moment that position is to be PLAYED,
+                // one latency (1 s, matching the +44100) ahead.
+                val pos = syncBaseTs +
+                    ((System.nanoTime() - baseNs) * 44100L / 1_000_000_000L).toInt()
                 val pkt = ByteArray(20)
                 pkt[0] = 0x80.toByte()
                 pkt[1] = 0xD4.toByte()
-                val now = curTS.get()
-                putBe32(pkt, 4, now)
+                putBe32(pkt, 4, pos)
                 val (sec, frac) = ntpNow()
-                putBe32(pkt, 8, sec)
+                putBe32(pkt, 8, sec + 1)
                 putBe32(pkt, 12, frac)
-                putBe32(pkt, 16, now + 44100)
+                putBe32(pkt, 16, pos + 44100)
                 controlSocket.send(DatagramPacket(pkt, pkt.size, dst))
             } catch (e: Exception) {
                 // 送信失敗は無視する。
