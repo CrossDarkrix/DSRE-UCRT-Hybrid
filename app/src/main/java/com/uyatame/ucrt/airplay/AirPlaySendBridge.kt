@@ -21,7 +21,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.Executors
 
 /**
- * アプリ側と core の AirPlay 送信 (AirPlaySender / AirPlayStreamer) の配線。
+ * アプリ側と core の AirPlay 送信 (AirPlaySender / LiveAirPlayStreamer) の配線。
  * キャストシートから _raop._tcp を NSD で探し、選ばれた受信機へ再生中の曲を
  * デコードして送る。発見の作法は CastManager (Chromecast) と揃えてある。
  */
@@ -62,7 +62,7 @@ object AirPlaySendBridge {
     private var sender: AirPlaySender? = null
 
     @Volatile
-    private var streamer: AirPlayStreamer? = null
+    private var streamer: LiveAirPlayStreamer? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     /** 送信中は Wi-Fi を眠らせない (省電力で UDP が止まるのを防ぐ)。 */
@@ -199,11 +199,12 @@ object AirPlaySendBridge {
     private var sessionOn = false
     @Volatile
     private var streamThread: Thread? = null
+
+    @Volatile
+    private var feedThread: Thread? = null
     private val loadGen = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
     private var loadedId: Long = Long.MIN_VALUE
-    @Volatile
-    private var loadedPcm: ShortArray? = null
     @Volatile
     private var loadedFromMs: Long = 0L
     @Volatile
@@ -221,7 +222,7 @@ object AirPlaySendBridge {
             try {
                 snd = AirPlaySender(device.host, device.port) { Log.d(TAG, it) }
                 snd.connect()
-                val strm = AirPlayStreamer(snd, device.host) { Log.d(TAG, it) }
+                val strm = LiveAirPlayStreamer(snd, device.host) { Log.d(TAG, it) }
                 sender = snd
                 streamer = strm
                 sessionOn = true
@@ -253,7 +254,9 @@ object AirPlaySendBridge {
 
     /**
      * PlayerController の startCurrent から呼ばれる: この曲を fromMs から送る。
-     * 実際のデコードと送信は executor / 送信スレッドで行う (ここは予約だけ)。
+     * デコードは供給スレッドが送信と並行して行う (ライブ方式) ので、
+     * ここではデコーダーを開いて頭出しまでで、待ち時間はほぼ無い。
+     * 実際の送信は executor / 送信スレッドで行う (ここは予約だけ)。
      */
     fun load(item: PlayItem, fromMs: Long, play: Boolean) {
         val snd = sender ?: return
@@ -261,36 +264,48 @@ object AirPlaySendBridge {
         val app = appCtx ?: return
         val gen = loadGen.incrementAndGet()
         executor.execute {
-            var step = "デコード"
+            var step = "デコード準備"
             try {
                 if (!sessionOn) return@execute
                 val uri = item.uri ?: throw IllegalStateException("この曲はAirPlay送信できません")
-                var pcm = loadedPcm
-                if (loadedId != item.id || pcm == null) {
-                    // 先にデコードする (その間、前の曲は流れ続ける)。
-                    // 止めてからデコードすると無音の待ち時間が丸ごと出る。
-                    step = "デコード (${uri.scheme})"
-                    pcm = decodeToPcm44k(app, uri, uri.lastPathSegment ?: "")
-                    loadedPcm = pcm
-                    loadedId = item.id
+                // 先にデコーダーを開いて頭出しする (その間、前の曲は流れ続ける)。
+                // デコード自体は供給スレッドがやるので、ここは一瞬で終わる。
+                step = "デコード準備 (${uri.scheme})"
+                val opened = Decoders.open(app, uri, uri.lastPathSegment ?: "")
+                val dec = opened.decoder
+                val fromFrames = fromMs * 44100L / 1000L
+                val totalFrames = if (dec.totalSamples > 0) {
+                    dec.totalSamples * 44100L / dec.sampleRate
+                } else {
+                    fromFrames
                 }
-                if (gen != loadGen.get() || !sessionOn) return@execute
+                val targetSample = fromMs * dec.sampleRate / 1000L
+                if (targetSample > 0) dec.seekSample(targetSample)
                 stopStreamRun()
+                if (gen != loadGen.get() || !sessionOn) {
+                    runCatching { opened.close() }
+                    return@execute
+                }
                 step = "送信"
                 runCatching { snd.flush() }
-                val total = (pcm.size / 2).toLong()
-                val fromFrames = fromMs * 44100L / 1000L
                 val base = strm.currentTimestamp()
-                snd.sendProgress(base, base + fromFrames, base + total)
+                snd.sendProgress(base, base + fromFrames, base + maxOf(totalFrames, fromFrames))
                 snd.sendMetadata(item.title, item.artist, item.album, "")
                 artworkOf(app, item)?.let { (bytes, mime) -> snd.sendArtwork(bytes, mime) }
                 snd.setVolume(volume * 30.0 - 30.0)
                 runCatching { AirPlaySendService.start(app, item.title, connected?.name ?: "") }
                 loadedFromMs = fromMs
+                loadedId = item.id
                 strm.paused = !play
+                val feedGen = strm.beginInput()
+                val feed = Thread { feedLoop(opened, dec, targetSample, feedGen, gen) }
+                feed.isDaemon = true
+                feed.name = "airplay-send-feed"
+                feedThread = feed
+                feed.start()
                 val th = Thread {
                     try {
-                        strm.stream(pcm, fromFrames.toInt())
+                        strm.streamLive()
                         if (strm.finishedNaturally && gen == loadGen.get() && sessionOn) {
                             // 送り切ったらプレイヤーに次の曲へ進んでもらう。
                             main.post { player?.next(auto = true) }
@@ -311,6 +326,45 @@ object AirPlaySendBridge {
         }
     }
 
+    /**
+     * 供給スレッド本体: デコーダー → リサンプラ → ストリーマのリングへ
+     * PCM を流し込む。リングが一杯の間は offer が待つので、デコードは
+     * 送信の少し先を行く程度に自然と律速される。
+     */
+    private fun feedLoop(opened: Decoders.Opened, dec: PcmDecoder, targetSample: Long, feedGen: Int, gen: Int) {
+        try {
+            val strm = streamer ?: return
+            val resampler = StreamingResampler()
+            resampler.configure(dec.sampleRate, dec.channels)
+            resampler.sink = { buf, n -> strm.offer(buf, n, feedGen) }
+            var first = true
+            while (dec.decodeNext()) {
+                if (gen != loadGen.get() || !sessionOn) break
+                if (first) {
+                    // seekSample は対象を含むブロックの手前に移るので、
+                    // ブロック先頭から対象までの分はリサンプラ側で捨てる。
+                    val skip = (targetSample - dec.frameSample).coerceAtLeast(0)
+                    if (skip > 0) resampler.skipSourceFrames(skip)
+                    first = false
+                }
+                resampler.feedBlock(dec)
+            }
+            resampler.finish()
+        } catch (e: FeedCancelled) {
+            // 世代が終わった供給は静かに捨てる。
+        } catch (e: Throwable) {
+            Log.w(TAG, "feed failed", e)
+        } finally {
+            runCatching { opened.close() }
+            // 供給が終わったことを送出側へ伝える (異常時も、送出を
+            // 永遠に待たせないため必ず呼ぶ)。
+            runCatching { streamer?.finishInput(feedGen) }
+        }
+    }
+
+    /** 供給が世代交代で打ち切られたことを示す (リサンプラの sink から投げる)。 */
+    private class FeedCancelled : Exception()
+
     private fun stopStreamRun() {
         streamer?.stop()
         val th = streamThread
@@ -318,6 +372,15 @@ object AirPlaySendBridge {
         if (th != null && th !== Thread.currentThread()) {
             try {
                 th.join(2000)
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        val fd = feedThread
+        feedThread = null
+        if (fd != null && fd !== Thread.currentThread()) {
+            try {
+                fd.join(1000)
             } catch (ie: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -368,7 +431,6 @@ object AirPlaySendBridge {
             }
             sender = null
             streamer = null
-            loadedPcm = null
             loadedId = Long.MIN_VALUE
             if (app != null) runCatching { AirPlaySendService.stop(app) }
             releaseWifiLock()
@@ -408,25 +470,10 @@ object AirPlaySendBridge {
     // ---------- デコード (44.1kHz / 16bit / ステレオへ) ----------
 
     /**
-     * 曲ファイルを UCRT 内蔵デコーダー (Decoders) でデコードし、
-     * 44.1kHz ステレオ PCM にする。端末の OS デコーダーは ALAC 等で
-     * 動かないことがあるため使わない (再生と同じ経路)。
-     */
-    private fun decodeToPcm44k(ctx: Context, uri: Uri, name: String): ShortArray {
-        val resampler = StreamingResampler()
-        Decoders.open(ctx, uri, name).use { opened ->
-            val dec = opened.decoder
-            resampler.configure(dec.sampleRate, dec.channels)
-            while (dec.decodeNext()) {
-                resampler.feedBlock(dec)
-            }
-        }
-        return resampler.finish()
-    }
-
-    /**
      * デコード済み PCM を 44.1kHz ステレオへ逐次変換する線形リサンプラ。
      * チャンク境界をまたぐ補間のため、消費済みサンプルは少し残して捨てる。
+     * sink を設定すると、変換できた分から逐次そちらへ渡す (ライブ供給用)。
+     * 設定しない場合は finish() で全量を返す (従来通り)。
      */
     private class StreamingResampler {
         private var srcRate = 44100
@@ -434,6 +481,24 @@ object AirPlaySendBridge {
         private var pending = ShortArray(0)
         private var pendingFrames = 0
         private var pos = 0.0 // pending 内の読み位置 (フレーム単位)
+
+        /** ライブ供給先。溜まった出力を逐次渡す (戻り値 false で中止)。 */
+        var sink: ((ShortArray, Int) -> Boolean)? = null
+
+        private var skipFrames = 0L
+
+        /** 先頭から捨てる入力フレーム数 (シーク位置合わせ)。 */
+        fun skipSourceFrames(n: Long) {
+            skipFrames = n.coerceAtLeast(0)
+        }
+
+        private fun flushSink() {
+            val s = sink ?: return
+            if (outSize == 0) return
+            val chunk = outBuf.copyOf(outSize)
+            outSize = 0
+            if (!s(chunk, chunk.size)) throw FeedCancelled()
+        }
         // 出力はボクシングなしの素の配列で貯める (ArrayList<Short> は
         // 1 サンプルごとにオブジェクト化して数百 MB 食い、OOM で落ちる)。
         private var outBuf = ShortArray(1 shl 20)
@@ -451,13 +516,21 @@ object AirPlaySendBridge {
 
         /** デコーダーの 1 ブロック (チャンネル別 Int サンプル) を取り込む。 */
         fun feedBlock(dec: PcmDecoder) {
-            val frames = dec.blockSize
+            var frames = dec.blockSize
             if (frames == 0) return
+            var start = 0
+            if (skipFrames > 0) {
+                val drop = minOf(skipFrames, frames.toLong()).toInt()
+                skipFrames -= drop
+                start = drop
+                frames -= drop
+                if (frames == 0) return
+            }
             val shift = dec.bitsPerSample - 16
             val shorts = ShortArray(frames * channels)
             for (i in 0 until frames) {
                 for (c in 0 until channels) {
-                    var v = dec.samples[c][i]
+                    var v = dec.samples[c][start + i]
                     v = if (shift > 0) v shr shift else if (shift < 0) v shl -shift else v
                     shorts[i * channels + c] = v.coerceIn(-32768, 32767).toShort()
                 }
@@ -468,6 +541,7 @@ object AirPlaySendBridge {
             pending = merged
             pendingFrames += frames
             emit(final = false)
+            flushSink()
         }
 
         private fun frameAt(frame: Int, ch: Int): Double {
@@ -506,6 +580,7 @@ object AirPlaySendBridge {
 
         fun finish(): ShortArray {
             emit(final = true)
+            flushSink()
             return outBuf.copyOf(outSize)
         }
     }
