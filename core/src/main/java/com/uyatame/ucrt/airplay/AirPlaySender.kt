@@ -6,6 +6,7 @@ import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Base64
 import java.security.SecureRandom
 
 /**
@@ -57,9 +58,22 @@ internal class AirPlaySender(
     var timingSocket: DatagramSocket? = null
         private set
 
+    /** ANNOUNCE 方式 (初代 AirTunes) のセッション ID。SETUP の応答で受け取り、以後全リクエストに付ける。 */
+    var sessionId: String = ""
+
+    /** 初代 AirTunes 方式で接続したかどうか (RECORD の無応答を許容する判定に使う)。 */
+    var announceMode: Boolean = false
+
+    /** ANNOUNCE 方式で相手へ宣言したコントロール用 UDP ソケット (再送要求の宛先)。 */
+    var controlSocket: DatagramSocket? = null
+
     private class Response(val statusLine: String, val headers: Map<String, String>, val body: ByteArray) {
         val isOk: Boolean get() = statusLine.contains("200")
     }
+
+    /** RTSP 応答ヘッダの名前は受信機ごとに大文字小文字が違うので、区別せずに引く。 */
+    private fun Map<String, String>.header(name: String): String? =
+        entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
     private fun step(msg: String) {
         log("[airplay-send] $msg")
@@ -81,10 +95,22 @@ internal class AirPlaySender(
 
     private val requestLock = Any()
 
-    private fun request(method: String, uri: String, contentType: String?, body: ByteArray?): Response =
-        synchronized(requestLock) { requestLocked(method, uri, contentType, body) }
+    private fun request(
+        method: String,
+        uri: String,
+        contentType: String?,
+        body: ByteArray?,
+        extraHeaders: List<String> = emptyList(),
+    ): Response =
+        synchronized(requestLock) { requestLocked(method, uri, contentType, body, extraHeaders) }
 
-    private fun requestLocked(method: String, uri: String, contentType: String?, body: ByteArray?): Response {
+    private fun requestLocked(
+        method: String,
+        uri: String,
+        contentType: String?,
+        body: ByteArray?,
+        extraHeaders: List<String>,
+    ): Response {
         val sock = socket ?: throw IOException("not connected")
         val out = output ?: throw IOException("not connected")
         sock.soTimeout = 5000
@@ -93,6 +119,8 @@ internal class AirPlaySender(
         head.append(method).append(' ').append(uri).append(" RTSP/1.0\r\n")
         head.append("CSeq: ").append(cseq).append("\r\n")
         head.append("User-Agent: GoAirPlay-Sender/0.1\r\n")
+        if (sessionId.isNotEmpty()) head.append("Session: ").append(sessionId).append("\r\n")
+        for (h in extraHeaders) head.append(h).append("\r\n")
         if (contentType != null) head.append("Content-Type: ").append(contentType).append("\r\n")
         if (body != null) head.append("Content-Length: ").append(body.size).append("\r\n")
         head.append("\r\n")
@@ -142,114 +170,206 @@ internal class AirPlaySender(
         // OPTIONS
         val opt = request("OPTIONS", "*", null, null)
         step("OPTIONS -> ${opt.statusLine}")
+        val serverHeader = opt.headers.header("Server") ?: ""
 
-        // GET /info
+        // GET /info を Server ヘッダより先に判定する。モダンな受信機
+        // (MirrorLab 0.31+ 等) は Server: AirTunes/220.68 を名乗っても
+        // /info には正規の bplist を返すため、ヘッダだけで初代 AirTunes
+        // と決めると ANNOUNCE 方式に誤判定し SETUP で失敗する。初代
+        // AirTunes 実機 (AirSpeaker 等) は /info に 400 を返して bplist
+        // が取れないので、判別は /info の成否で行う。
         val infoResp = request("GET", "/info", null, null)
-        val info = Bplist.read(infoResp.body) as? Map<*, *>
-            ?: throw IOException("/info: not a bplist dict")
-        serverName = info["name"] as? String ?: ""
-        serverEdPub = info["pk"] as? ByteArray
-        step("GET /info -> ${infoResp.statusLine}: name=\"$serverName\" pk=${serverEdPub?.size ?: 0} bytes")
-        if (serverEdPub?.size != 32) throw IOException("/info pk missing")
+        val info = if (infoResp.body.isEmpty()) null
+            else runCatching { Bplist.read(infoResp.body) as? Map<*, *> }.getOrNull()
+        if (info == null && serverHeader.startsWith("AirTunes/")) {
+            // 初代 AirTunes 方式 (AirPort Express 時代): /info もペアリングも
+            // FairPlay もない。ANNOUNCE/SDP + Transport でポート交渉する。
+            announceMode = true
+            handshakeAnnounce()
+            setVolume(-9.0)
+        } else {
+            serverName = info?.get("name") as? String ?: ""
+            serverEdPub = info?.get("pk") as? ByteArray
+            val paired = serverEdPub?.size == 32
+            if (info == null) {
+                step("GET /info -> ${infoResp.statusLine}: empty or unparseable body - pairing will be skipped")
+            } else {
+                step("GET /info -> ${infoResp.statusLine}: name=\"$serverName\" pk=${serverEdPub?.size ?: 0} bytes")
+                if (!paired) step("GET /info: no usable pk - pairing will be skipped")
+            }
 
-        // pair-setup
-        val ps = request("POST", "/pair-setup", "application/octet-stream", identity.edPublicBytes)
-        if (ps.body.size != 32) throw IOException("pair-setup: response ${ps.body.size} bytes, want 32")
-        serverEdPub = ps.body
-        step("pair-setup -> ${ps.statusLine}: server Ed25519 pk received")
+            if (paired) {
+            // pair-setup
+            val ps = request("POST", "/pair-setup", "application/octet-stream", identity.edPublicBytes)
+            if (ps.body.size != 32) throw IOException("pair-setup: response ${ps.body.size} bytes, want 32")
+            serverEdPub = ps.body
+            step("pair-setup -> ${ps.statusLine}: server Ed25519 pk received")
 
-        // pair-verify step 1
-        val x = PairCrypto.generateX25519()
-        val myEcdhPub = x.pubBytes
-        val step1 = ByteArray(4 + 32 + 32)
-        step1[0] = 1
-        myEcdhPub.copyInto(step1, 4)
-        identity.edPublicBytes.copyInto(step1, 36)
-        val pv1 = request("POST", "/pair-verify", "application/octet-stream", step1)
-        if (pv1.body.size != 96) throw IOException("pair-verify step1: response ${pv1.body.size} bytes, want 96")
-        val serverEcdhPub = pv1.body.copyOfRange(0, 32)
-        val encSig = pv1.body.copyOfRange(32, 96)
-        ecdhSecret = PairCrypto.x25519Secret(x.priv, serverEcdhPub)
-        val sig = PairCrypto.aesCtrWithSecret(ecdhSecret, encSig)
-        if (!AirPlayIdentity.verify(serverEdPub!!, serverEcdhPub + myEcdhPub, sig)) {
-            throw IOException("pair-verify step1: server signature INVALID")
+            // pair-verify step 1
+            val x = PairCrypto.generateX25519()
+            val myEcdhPub = x.pubBytes
+            val step1 = ByteArray(4 + 32 + 32)
+            step1[0] = 1
+            myEcdhPub.copyInto(step1, 4)
+            identity.edPublicBytes.copyInto(step1, 36)
+            val pv1 = request("POST", "/pair-verify", "application/octet-stream", step1)
+            if (pv1.body.size != 96) throw IOException("pair-verify step1: response ${pv1.body.size} bytes, want 96")
+            val serverEcdhPub = pv1.body.copyOfRange(0, 32)
+            val encSig = pv1.body.copyOfRange(32, 96)
+            ecdhSecret = PairCrypto.x25519Secret(x.priv, serverEcdhPub)
+            val sig = PairCrypto.aesCtrWithSecret(ecdhSecret, encSig)
+            if (!AirPlayIdentity.verify(serverEdPub!!, serverEcdhPub + myEcdhPub, sig)) {
+                throw IOException("pair-verify step1: server signature INVALID")
+            }
+            step("pair-verify step1 -> ${pv1.statusLine}: server signature verified")
+
+            // pair-verify step 2 (受信側は CTR を 1 ブロック進めてから復号する)
+            val mySig = identity.sign(myEcdhPub + serverEcdhPub)
+            val (ctrKey, ctrIv) = PairCrypto.deriveKeyIV(ecdhSecret)
+            val burned = PairCrypto.aesCtr(ctrKey, ctrIv, ByteArray(64) + mySig)
+            val encMySig = burned.copyOfRange(64, 128)
+            val step2 = ByteArray(4 + 64)
+            encMySig.copyInto(step2, 4)
+            val pv2 = request("POST", "/pair-verify", "application/octet-stream", step2)
+            requireOk("pair-verify step2", pv2)
+            step("pair-verify step2 -> ${pv2.statusLine}: receiver accepted our signature")
+            }
+
+            // fp-setup phase 1
+            val fp1 = ByteArray(16)
+            fp1[4] = 0x03
+            fp1[14] = mode.toByte()
+            val f1 = request("POST", "/fp-setup", "application/octet-stream", fp1)
+            requireOk("fp-setup phase1", f1)
+            step("fp-setup phase1 -> ${f1.statusLine}: canned reply ${f1.body.size} bytes (mode $mode)")
+
+            // fp-setup phase 2
+            val plain = ByteArray(128).also { random.nextBytes(it) }
+            keymsg = PlayfairSend.buildKeymsg(plain, mode, random)
+            val f2 = request("POST", "/fp-setup", "application/octet-stream", keymsg)
+            requireOk("fp-setup phase2", f2)
+            val echoOk = f2.body.size == 32 &&
+                f2.body.copyOfRange(12, 32).contentEquals(keymsg.copyOfRange(144, 164))
+            step("fp-setup phase2 -> ${f2.statusLine}: reply ${f2.body.size} bytes, keymsg trailer echo ok: $echoOk")
+            if (!echoOk) throw IOException("fp-setup phase2: keymsg trailer echo mismatch")
+
+            // SETUP 1
+            val pfKey = ByteArray(16).also { random.nextBytes(it) }
+            aesKey = if (paired) {
+                PairCrypto.sha512(pfKey + ecdhSecret).copyOfRange(0, 16)
+            } else {
+                // ペアリングなし (旧方式): FairPlay の鍵がそのままストリーム鍵。
+                step("no pairing: stream key = playfair key directly (old protocol)")
+                pfKey
+            }
+            aesIV = ByteArray(16).also { random.nextBytes(it) }
+            val ekey = PlayfairSend.playfairEncrypt(keymsg, pfKey, random)
+            val ts = DatagramSocket(null)
+            ts.bind(InetSocketAddress(0))
+            timingSocket = ts
+            val setup1 = mapOf<String, Any?>(
+                "ekey" to ekey,
+                "eiv" to aesIV,
+                "timingPort" to ts.localPort.toLong(),
+            )
+            val s1 = request("SETUP", rtspUrl, "application/x-apple-binary-plist", Bplist.write(setup1))
+            requireOk("SETUP 1", s1)
+            val resp1 = Bplist.read(s1.body) as? Map<*, *>
+            serverTimingPort = (resp1?.get("timingPort") as? Long)?.toInt() ?: 0
+            step("SETUP 1 -> ${s1.statusLine}: server timingPort=$serverTimingPort")
+
+            // SETUP 2 (音声ストリーム type 96)
+            val setup2 = mapOf<String, Any?>(
+                "streams" to listOf(
+                    mapOf<String, Any?>(
+                        "type" to 96L,
+                        "ct" to 2L,
+                        "spf" to 352L,
+                    )
+                )
+            )
+            val s2 = request("SETUP", rtspUrl, "application/x-apple-binary-plist", Bplist.write(setup2))
+            requireOk("SETUP 2", s2)
+            val resp2 = Bplist.read(s2.body) as? Map<*, *>
+            val streams = resp2?.get("streams") as? List<*>
+            val stream0 = streams?.firstOrNull() as? Map<*, *>
+            dataPort = (stream0?.get("dataPort") as? Long)?.toInt() ?: 0
+            controlPort = (stream0?.get("controlPort") as? Long)?.toInt() ?: 0
+            step("SETUP 2 -> ${s2.statusLine}: dataPort=$dataPort controlPort=$controlPort")
+            if (dataPort == 0) throw IOException("SETUP 2: no dataPort in response")
+            setVolume(-9.0)
         }
-        step("pair-verify step1 -> ${pv1.statusLine}: server signature verified")
 
-        // pair-verify step 2 (受信側は CTR を 1 ブロック進めてから復号する)
-        val mySig = identity.sign(myEcdhPub + serverEcdhPub)
-        val (ctrKey, ctrIv) = PairCrypto.deriveKeyIV(ecdhSecret)
-        val burned = PairCrypto.aesCtr(ctrKey, ctrIv, ByteArray(64) + mySig)
-        val encMySig = burned.copyOfRange(64, 128)
-        val step2 = ByteArray(4 + 64)
-        encMySig.copyInto(step2, 4)
-        val pv2 = request("POST", "/pair-verify", "application/octet-stream", step2)
-        requireOk("pair-verify step2", pv2)
-        step("pair-verify step2 -> ${pv2.statusLine}: receiver accepted our signature")
+        // RECORD (AirTunes 方式には RECORD に応答しない受信機がある:
+        // AirSpeaker はセッションを受け付けるのに RECORD だけ無応答。
+        // そちらでは RTP ストリーム自体が再生開始の合図なので続行する)
+        if (announceMode) {
+            try {
+                val rec = request("RECORD", rtspUrl, null, null)
+                step("RECORD -> ${rec.statusLine}: session established with \"$serverName\"")
+            } catch (e: Exception) {
+                step("RECORD: no answer (${e.message}) - continuing anyway (AirTunes receiver)")
+            }
+        } else {
+            val rec = request("RECORD", rtspUrl, null, null)
+            requireOk("RECORD", rec)
+            step("RECORD -> ${rec.statusLine}: session established with \"$serverName\"")
+        }
+    }
 
-        // fp-setup phase 1
-        val fp1 = ByteArray(16)
-        fp1[4] = 0x03
-        fp1[14] = mode.toByte()
-        val f1 = request("POST", "/fp-setup", "application/octet-stream", fp1)
-        requireOk("fp-setup phase1", f1)
-        step("fp-setup phase1 -> ${f1.statusLine}: canned reply ${f1.body.size} bytes (mode $mode)")
+    // ---------- ANNOUNCE 方式 (初代 AirTunes) ----------
 
-        // fp-setup phase 2
-        val plain = ByteArray(128).also { random.nextBytes(it) }
-        keymsg = PlayfairSend.buildKeymsg(plain, mode, random)
-        val f2 = request("POST", "/fp-setup", "application/octet-stream", keymsg)
-        requireOk("fp-setup phase2", f2)
-        val echoOk = f2.body.size == 32 &&
-            f2.body.copyOfRange(12, 32).contentEquals(keymsg.copyOfRange(144, 164))
-        step("fp-setup phase2 -> ${f2.statusLine}: reply ${f2.body.size} bytes, keymsg trailer echo ok: $echoOk")
-        if (!echoOk) throw IOException("fp-setup phase2: keymsg trailer echo mismatch")
-
-        // SETUP 1
-        val pfKey = ByteArray(16).also { random.nextBytes(it) }
-        aesKey = PairCrypto.sha512(pfKey + ecdhSecret).copyOfRange(0, 16)
+    /**
+     * 初代 AirTunes 方式のハンドシェイク。SDP で RSA-OAEP 暗号化した
+     * ストリーム鍵を知らせ、Transport ヘッダでポートを交渉する。
+     * 終了時点で aesKey / aesIV / dataPort / controlPort /
+     * serverTimingPort / timingSocket / controlSocket / sessionId が
+     * セットされ、RECORD からは通常の流れと合流する。
+     */
+    private fun handshakeAnnounce() {
+        aesKey = ByteArray(16).also { random.nextBytes(it) }
         aesIV = ByteArray(16).also { random.nextBytes(it) }
-        val ekey = PlayfairSend.playfairEncrypt(keymsg, pfKey, random)
+        val encKey = AirTunes.wrapKey(aesKey)
         val ts = DatagramSocket(null)
         ts.bind(InetSocketAddress(0))
         timingSocket = ts
-        val setup1 = mapOf<String, Any?>(
-            "ekey" to ekey,
-            "eiv" to aesIV,
-            "timingPort" to ts.localPort.toLong(),
-        )
-        val s1 = request("SETUP", rtspUrl, "application/x-apple-binary-plist", Bplist.write(setup1))
-        requireOk("SETUP 1", s1)
-        val resp1 = Bplist.read(s1.body) as? Map<*, *>
-        serverTimingPort = (resp1?.get("timingPort") as? Long)?.toInt() ?: 0
-        step("SETUP 1 -> ${s1.statusLine}: server timingPort=$serverTimingPort")
-
-        // SETUP 2
-        val setup2 = mapOf<String, Any?>(
-            "streams" to listOf(
-                mapOf<String, Any?>(
-                    "type" to 96L,
-                    "ct" to 2L,
-                    "spf" to 352L,
-                )
-            )
-        )
-        val s2 = request("SETUP", rtspUrl, "application/x-apple-binary-plist", Bplist.write(setup2))
-        requireOk("SETUP 2", s2)
-        val resp2 = Bplist.read(s2.body) as? Map<*, *>
-        val streams = resp2?.get("streams") as? List<*>
-        val stream0 = streams?.firstOrNull() as? Map<*, *>
-        dataPort = (stream0?.get("dataPort") as? Long)?.toInt() ?: 0
-        controlPort = (stream0?.get("controlPort") as? Long)?.toInt() ?: 0
-        step("SETUP 2 -> ${s2.statusLine}: dataPort=$dataPort controlPort=$controlPort")
-        if (dataPort == 0) throw IOException("SETUP 2: no dataPort in response")
-
-        // 音量 + RECORD
-        setVolume(-9.0)
-        val rec = request("RECORD", rtspUrl, null, null)
-        requireOk("RECORD", rec)
-        step("RECORD -> ${rec.statusLine}: session established with \"$serverName\"")
+        val cs = DatagramSocket(null)
+        cs.bind(InetSocketAddress(0))
+        controlSocket = cs
+        val localIp = socket!!.localAddress.hostAddress
+        val sdp = buildString {
+            append("v=0\r\n")
+            append("o=iTunes 0 0 IN IP4 ").append(localIp).append("\r\n")
+            append("s=iTunes\r\n")
+            append("c=IN IP4 ").append(host).append("\r\n")
+            append("t=0 0\r\n")
+            append("m=audio 0 RTP/AVP 96\r\n")
+            append("a=rtpmap:96 AppleLossless\r\n")
+            append("a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n")
+            append("a=rsaaeskey:").append(Base64.getEncoder().encodeToString(encKey)).append("\r\n")
+            append("a=aesiv:").append(Base64.getEncoder().encodeToString(aesIV)).append("\r\n")
+        }
+        val ann = request("ANNOUNCE", rtspUrl, "application/sdp", sdp.toByteArray(Charsets.US_ASCII))
+        requireOk("ANNOUNCE", ann)
+        step("ANNOUNCE -> ${ann.statusLine}: SDP accepted (AirTunes dialect, RSA-OAEP stream key)")
+        val transport = "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${cs.localPort};timing_port=${ts.localPort}"
+        val st = request("SETUP", rtspUrl, null, null, listOf("Transport: $transport"))
+        requireOk("SETUP", st)
+        sessionId = st.headers.header("Session") ?: ""
+        val respTransport = st.headers.header("Transport") ?: ""
+        for (kv in respTransport.split(";")) {
+            val kvParts = kv.trim().split("=", limit = 2)
+            if (kvParts.size != 2) continue
+            when (kvParts[0]) {
+                "server_port" -> dataPort = kvParts[1].toIntOrNull() ?: 0
+                "control_port" -> controlPort = kvParts[1].toIntOrNull() ?: 0
+                "timing_port" -> serverTimingPort = kvParts[1].toIntOrNull() ?: 0
+            }
+        }
+        step("SETUP -> ${st.statusLine}: dataPort=$dataPort controlPort=$controlPort timingPort=$serverTimingPort session=\"$sessionId\" (Transport negotiation)")
+        if (dataPort == 0) throw IOException("SETUP: no server_port in Transport response \"$respTransport\"")
     }
+
 
     // ---------- セッションパラメータ ----------
 
@@ -319,6 +439,8 @@ internal class AirPlaySender(
         socket = null
         timingSocket?.close()
         timingSocket = null
+        controlSocket?.close()
+        controlSocket = null
     }
 
     companion object {

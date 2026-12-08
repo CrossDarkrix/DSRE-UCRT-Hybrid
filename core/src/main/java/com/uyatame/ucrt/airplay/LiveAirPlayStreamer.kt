@@ -348,37 +348,78 @@ internal class LiveAirPlayStreamer(
         val dst = InetSocketAddress(InetAddress.getByName(host), sender.serverTimingPort)
         val buf = ByteArray(64)
         var exchanges = 0
+        var dumped = 0
+        var answered = 0
+        var lastReqSentMs = 0L
+        var pendingT1 = 0L
+        try {
+            timing.soTimeout = 500
+        } catch (e: Exception) {
+            // ソケットが既に閉じている場合は何もしない。
+        }
         while (alive(gen)) {
+            // 自分のタイミング要求は 3 秒に 1 回だけ送り、残りの時間は
+            // 受信機からの要求を待ち受けて即座に応答する (初代方式では
+            // 受信機がタイミングの主で、こちらの応答から再生クロックを
+            // 作る。応答が遅れると再生が始まらない受信機がある)。
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastReqSentMs >= 3000) {
+                try {
+                    val req = ByteArray(32)
+                    req[0] = 0x80.toByte()
+                    req[1] = 0xd2.toByte()
+                    val (t1sec, t1frac) = ntpNow()
+                    putBe32(req, 24, t1sec)
+                    putBe32(req, 28, t1frac)
+                    pendingT1 = ntpToNs(t1sec, t1frac)
+                    timing.send(DatagramPacket(req, req.size, dst))
+                    lastReqSentMs = nowMs
+                } catch (e: Exception) {
+                    // 送信失敗は無視して受信を続ける。
+                }
+            }
             try {
-                val req = ByteArray(32)
-                req[0] = 0x80.toByte()
-                req[1] = 0xd2.toByte()
-                val (t1sec, t1frac) = ntpNow()
-                putBe32(req, 24, t1sec)
-                putBe32(req, 28, t1frac)
-                val t1 = ntpToNs(t1sec, t1frac)
-                timing.send(DatagramPacket(req, req.size, dst))
-                timing.soTimeout = 500
                 val resp = DatagramPacket(buf, buf.size)
                 timing.receive(resp)
                 if (resp.length < 32) continue
-                val (t4sec, t4frac) = ntpNow()
-                val t4 = ntpToNs(t4sec, t4frac)
-                val t2 = ntpToNs(be32(buf, 16), be32(buf, 20))
-                val t3 = ntpToNs(be32(buf, 24), be32(buf, 28))
-                val offset = ((t2 - t1) + (t3 - t4)) / 2
-                val rtt = (t4 - t1) - (t3 - t2)
-                exchanges++
-                if (exchanges <= 3 || exchanges % 20 == 0) {
-                    step("timing #$exchanges: clock offset ${offset / 1_000_000.0}ms, rtt ${rtt / 1_000_000.0}ms")
+                if (dumped < 3) {
+                    dumped++
+                    val n = if (resp.length < 32) resp.length else 32
+                    val hex = (0 until n).joinToString("") { "%02x".format(buf[it]) }
+                    step("timing raw #$dumped from ${resp.address.hostAddress}:${resp.port}: $hex")
+                }
+                if (buf[1] == 0xd2.toByte()) {
+                    val r = ByteArray(32)
+                    r[0] = 0x80.toByte()
+                    r[1] = 0xd3.toByte()
+                    r[2] = buf[2]
+                    r[3] = buf[3]
+                    System.arraycopy(buf, 24, r, 8, 8)
+                    val (rs, rf) = ntpNow()
+                    putBe32(r, 16, rs)
+                    putBe32(r, 20, rf)
+                    val (ts2, tf2) = ntpNow()
+                    putBe32(r, 24, ts2)
+                    putBe32(r, 28, tf2)
+                    timing.send(DatagramPacket(r, r.size, resp.address, resp.port))
+                    answered++
+                    if (answered <= 3) step("timing: answered receiver's timing request (#$answered)")
+                    continue
+                }
+                if (buf[1] == 0xd3.toByte() && pendingT1 != 0L) {
+                    val (t4sec, t4frac) = ntpNow()
+                    val t4 = ntpToNs(t4sec, t4frac)
+                    val t2 = ntpToNs(be32(buf, 16), be32(buf, 20))
+                    val t3 = ntpToNs(be32(buf, 24), be32(buf, 28))
+                    val offset = ((t2 - pendingT1) + (t3 - t4)) / 2
+                    val rtt = (t4 - pendingT1) - (t3 - t2)
+                    exchanges++
+                    if (exchanges <= 3 || exchanges % 20 == 0) {
+                        step("timing #$exchanges: clock offset ${offset / 1_000_000.0}ms, rtt ${rtt / 1_000_000.0}ms")
+                    }
                 }
             } catch (e: Exception) {
-                // タイムアウト等は無視して次周期へ。
-            }
-            var waited = 0L
-            while (alive(gen) && waited < 3000) {
-                Thread.sleep(100)
-                waited += 100
+                // 受信タイムアウト (500ms) は通常運転。
             }
         }
     }

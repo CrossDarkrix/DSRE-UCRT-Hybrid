@@ -112,8 +112,7 @@ internal class AirPlayStreamer(
         val addr = InetAddress.getByName(host)
         val dataSocket = DatagramSocket()
         dataSocket.connect(InetSocketAddress(addr, sender.dataPort))
-        val controlSocket = DatagramSocket(null)
-        controlSocket.bind(InetSocketAddress(0))
+        val controlSocket = sender.controlSocket ?: DatagramSocket(null).apply { bind(InetSocketAddress(0)) }
         val threads = listOf(
             Thread { timingLoop(gen) }.apply { isDaemon = true; name = "airplay-timing" },
             Thread { syncLoop(gen, controlSocket, addr) }.apply { isDaemon = true; name = "airplay-sync" },
@@ -176,6 +175,7 @@ internal class AirPlayStreamer(
             // 長い join で次の曲を待たせない (ループは全て daemon)。
             dataSocket.close()
             controlSocket.close()
+            if (sender.controlSocket === controlSocket) sender.controlSocket = null
             threads.forEach { it.join(300) }
         }
     }
