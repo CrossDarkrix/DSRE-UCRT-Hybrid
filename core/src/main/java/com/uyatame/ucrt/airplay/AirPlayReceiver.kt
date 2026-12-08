@@ -84,15 +84,23 @@ internal class AirPlayReceiver(
     /** UDP 受信 (タイミング / データ / 制御) と ALAC デコード (Phase 3)。 */
     internal val stream = AirPlayStream(log)
 
+    /** Ed25519 公開鍵の小文字 hex (Go 0.32 の pk= 広告と同じ形式)。 */
+    private fun pkHex(): String =
+        identity.edPublicBytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
     fun raopTxt(): List<String> = listOf(
-        "txtvers=1", "ch=2", "cn=0,1,2,3", "da=true", "et=0,3,5", "md=0,1,2",
+        "txtvers=1", "ch=2", "cn=0,1,2,3", "da=true", "et=0,3,5",
+        // Go 0.32 (0.31 UxPlay パリティセット) に一致: ft と pk を広告する。
+        "ft=0x527FFEE6,0x0", "md=0,1,2",
         "pw=false", "sr=44100", "ss=16", "tp=UDP", "vn=65537", "vs=220.68",
-        "am=AppleTV3,2", "sf=0x4",
+        "am=AppleTV3,2", "pk=" + pkHex(), "sf=0x4",
     )
 
     fun airplayTxt(): List<String> = listOf(
-        "deviceid=$deviceId", "features=0x5A7FFFF7,0x1E", "flags=0x4",
-        "model=AppleTV3,2", "pw=false", "srcvers=220.68", "vv=2",
+        "deviceid=$deviceId", "features=0x527FFEE6,0x0", "flags=0x4",
+        "model=AppleTV3,2", "pk=" + pkHex(),
+        "pi=2f1a4d2c-0000-4000-8000-000000000000",
+        "pw=false", "srcvers=220.68", "vv=2",
     )
 
     /** RAOP の mDNS インスタンス名: "<MAC (コロンなし小文字)>@<受信機名>"。 */
@@ -201,7 +209,12 @@ internal class AirPlayReceiver(
                 val sb = StringBuilder()
                 sb.append("RTSP/1.0 ").append(resp.status).append("\r\n")
                 headers["cseq"]?.let { sb.append("CSeq: ").append(it).append("\r\n") }
-                sb.append("Server: UCRT-AirPlay/1.0\r\n")
+                sb.append("Server: AirTunes/220.68\r\n")
+                // Go 0.32 と同じ UxPlay パリティ: RECORD 以外の応答には
+                // digital の Audio-Jack-Status を付ける (RECORD は analog 版を返す)。
+                if (method != "RECORD" && headers.containsKey("cseq")) {
+                    sb.append("Audio-Jack-Status: connected; type=digital\r\n")
+                }
                 for (h in resp.extraHeaders) sb.append(h).append("\r\n")
                 if (resp.contentType.isNotEmpty()) sb.append("Content-Type: ").append(resp.contentType).append("\r\n")
                 if (resp.body != null) sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
@@ -295,7 +308,14 @@ internal class AirPlayReceiver(
             method == "RECORD" -> {
                 listener.onRecordRequest(session)
                 log("[conn] RECORD")
-                Response("200 OK")
+                // Go 0.32 と同じ: 音声レイテンシと analog の Audio-Jack-Status を返す。
+                Response(
+                    "200 OK",
+                    extraHeaders = listOf(
+                        "Audio-Latency: 11025",
+                        "Audio-Jack-Status: connected; type=analog",
+                    ),
+                )
             }
             method == "FLUSH" -> {
                 stream.reset()
@@ -413,7 +433,10 @@ internal class AirPlayReceiver(
                 // qualifier でなければ通常の /info 応答に落ちる。
             }
         }
-        val features = 0x5A7FFFF7L or (0x1EL shl 32)
+        // Go 0.32 と同じ UxPlay 実効 features セット (上位ワード 0)。
+        // bit 27 (レガシーペアリング) と bit 0/4 (ビデオ/HLS) を落とし、
+        // 送信側をクラシック方言に誘導する (0.31 UxPlay パリティセット)。
+        val features = 0x527FFEE6L
         val info = linkedMapOf<String, Any?>(
             "deviceID" to deviceId,
             "macAddress" to deviceId,
